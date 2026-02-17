@@ -1,4 +1,4 @@
-import { MessageSquare, Loader2, QrCode, Copy, Trash2 } from "lucide-react";
+import { MessageSquare, Loader2, QrCode, Copy, Trash2, ArrowLeft } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -22,7 +22,7 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { useAuth } from "@/hooks/useAuth";
 import { supabase } from "@/lib/supabase";
 import { toast } from "sonner";
@@ -67,14 +67,21 @@ export default function Integrations() {
   const [instanceDetails, setInstanceDetails] = useState<any>(null);
   const [isDeletingInstance, setIsDeletingInstance] = useState(false);
   const [showDeleteDialog, setShowDeleteDialog] = useState(false);
+  const [verificationAttempts, setVerificationAttempts] = useState(0);
+  const verificationAttemptsRef = useRef(0);
+  const [shouldShowPairing, setShouldShowPairing] = useState(() => {
+    // Verificar localStorage para ver se o usuário escondeu a tela de pareamento
+    const hidden = localStorage.getItem(`whatsapp_pairing_hidden_${organization?.id}`);
+    return hidden !== "true";
+  });
 
   // Carregar instância existente do banco ao montar o componente
   useEffect(() => {
     console.log("useEffect disparado, organization?.id:", organization?.id);
-    if (organization?.id) {
+    if (organization?.id && shouldShowPairing) {
       loadExistingInstance();
     }
-  }, [organization?.id]);
+  }, [organization?.id, shouldShowPairing]);
 
   // Debug: monitorar mudanças no dbInstance
   useEffect(() => {
@@ -83,22 +90,105 @@ export default function Integrations() {
 
   // Carregar detalhes da instância automaticamente se já estiver conectado
   useEffect(() => {
-    if (dbInstance?.status === "connected" && !instanceDetails) {
+    if (dbInstance?.status === "connected" && !instanceDetails && dbInstance?.instance_id) {
       console.log("Instância já conectada, carregando detalhes...");
       handleListInstance();
     }
-  }, [dbInstance?.status]);
+  }, [dbInstance?.status, dbInstance?.instance_id]);
 
   // Verificar conexão automaticamente a cada 2 segundos quando tiver QR ou Pairing Code
   useEffect(() => {
     if (!dbInstance) return;
-    if (dbInstance.status === "connected") return;
-    if (!dbInstance.qr_code && !dbInstance.pairing_code) return;
+    if (dbInstance.status === "connected") {
+      setIsCheckingConnection(false);
+      verificationAttemptsRef.current = 0;
+      setVerificationAttempts(0); // Resetar contador quando conectado
+      return;
+    }
+    if (!dbInstance.qr_code && !dbInstance.pairing_code) {
+      setIsCheckingConnection(false);
+      verificationAttemptsRef.current = 0;
+      setVerificationAttempts(0); // Resetar contador quando não há QR/pairing
+      return;
+    }
 
     console.log("Iniciando verificação automática de conexão...");
     setIsCheckingConnection(true);
 
+    let intervalId: NodeJS.Timeout | null = null;
+    let isMounted = true;
+    
+    // Resetar contador ao iniciar nova verificação
+    verificationAttemptsRef.current = 0;
+    setVerificationAttempts(0);
+
+    const resetConnection = async () => {
+      console.log("⏰ Limite de 10 tentativas atingido. Resetando conexão...");
+      
+      // Limpar QR code e pairing code do banco
+      const { error: updateError } = await supabase
+        .from("whatsapp_instances")
+        .update({ 
+          qr_code: null,
+          pairing_code: null,
+          status: "pending"
+        })
+        .eq("id", dbInstance.id);
+
+      if (updateError) {
+        console.error("Erro ao limpar QR code:", updateError);
+        toast.error("Erro ao resetar conexão");
+      } else {
+        console.log("QR code e pairing code removidos do banco");
+        // Atualizar estado local
+        setDbInstance((prev) => {
+          if (prev && prev.id === dbInstance.id) {
+            return { 
+              ...prev, 
+              qr_code: null,
+              pairing_code: null,
+              status: "pending"
+            };
+          }
+          return prev;
+        });
+        
+        verificationAttemptsRef.current = 0;
+        setVerificationAttempts(0);
+        setIsCheckingConnection(false);
+        toast.info("Limite de tentativas atingido. Por favor, gere um novo QR Code.");
+      }
+    };
+
     const checkConnection = async () => {
+      // Verificar se ainda está montado e se o status não mudou
+      if (!isMounted) return;
+      
+      // Verificar novamente antes de fazer a requisição
+      if (dbInstance.status === "connected") {
+        if (intervalId) clearInterval(intervalId);
+        setIsCheckingConnection(false);
+        verificationAttemptsRef.current = 0;
+        setVerificationAttempts(0);
+        return;
+      }
+
+      // Incrementar contador de tentativas
+      verificationAttemptsRef.current += 1;
+      setVerificationAttempts(verificationAttemptsRef.current);
+      console.log(`Tentativa ${verificationAttemptsRef.current} de 10`);
+
+      // Verificar se atingiu o limite de 10 tentativas
+      if (verificationAttemptsRef.current >= 10) {
+        if (intervalId) {
+          clearInterval(intervalId);
+          intervalId = null;
+        }
+        setIsCheckingConnection(false);
+        await resetConnection();
+        return;
+      }
+
       try {
         console.log("Verificando conexão...");
         
@@ -128,6 +218,9 @@ export default function Integrations() {
         const result = await response.json();
         console.log("Resultado da verificação:", result);
 
+        // Verificar se ainda está montado após a requisição
+        if (!isMounted) return;
+
         // Verificar se está conectado (aceitar vários formatos de resposta)
         const data = Array.isArray(result) ? result[0] : result;
         
@@ -143,6 +236,16 @@ export default function Integrations() {
         if (isConnected) {
           console.log("✅ WhatsApp conectado com sucesso!");
           
+          // Parar o intervalo imediatamente
+          if (intervalId) {
+            clearInterval(intervalId);
+            intervalId = null;
+          }
+          
+          setIsCheckingConnection(false);
+          verificationAttemptsRef.current = 0;
+          setVerificationAttempts(0); // Resetar contador ao conectar
+          
           // Atualizar status no banco
           const { error: updateError } = await supabase
             .from("whatsapp_instances")
@@ -153,21 +256,22 @@ export default function Integrations() {
             console.error("Erro ao atualizar status:", updateError);
           } else {
             console.log("Status atualizado no banco para 'connected'");
+            // Atualizar estado local apenas após sucesso no banco
+            setDbInstance((prev) => {
+              if (prev && prev.id === dbInstance.id) {
+                return { ...prev, status: "connected" };
+              }
+              return prev;
+            });
           }
 
-          // Atualizar estado local
-          setDbInstance({
-            ...dbInstance,
-            status: "connected",
-          });
-
-          setIsCheckingConnection(false);
           toast.success("WhatsApp conectado com sucesso! 🎉");
         } else {
-          console.log("⏳ Ainda não conectado, continuando verificação...");
+          console.log(`⏳ Ainda não conectado (tentativa ${verificationAttemptsRef.current}/10)...`);
         }
       } catch (error) {
         console.error("Erro ao verificar conexão:", error);
+        if (!isMounted) return;
       }
     };
 
@@ -175,15 +279,28 @@ export default function Integrations() {
     checkConnection();
 
     // Continuar verificando a cada 2 segundos
-    const interval = setInterval(checkConnection, 2000);
+    intervalId = setInterval(() => {
+      // Verificar novamente antes de cada verificação
+      if (!isMounted || dbInstance.status === "connected") {
+        if (intervalId) clearInterval(intervalId);
+        setIsCheckingConnection(false);
+        verificationAttemptsRef.current = 0;
+        setVerificationAttempts(0);
+        return;
+      }
+      checkConnection();
+    }, 2000);
 
     // Limpar interval ao desmontar ou quando conectar
     return () => {
       console.log("Limpando interval de verificação");
-      clearInterval(interval);
+      isMounted = false;
+      if (intervalId) {
+        clearInterval(intervalId);
+      }
       setIsCheckingConnection(false);
     };
-  }, [dbInstance?.id, dbInstance?.status, dbInstance?.qr_code, dbInstance?.pairing_code, organization?.id]);
+  }, [dbInstance?.id, dbInstance?.instance_id, organization?.id]);
 
   const loadExistingInstance = async () => {
     if (!organization?.id) {
@@ -226,8 +343,10 @@ export default function Integrations() {
         console.log("Instance data convertida:", instance);
         setInstanceData(instance);
         setShowPairingCard(true);
+        setShouldShowPairing(true); // Permitir mostrar tela de pareamento
       } else {
         console.log("Nenhuma instância encontrada no banco");
+        setShouldShowPairing(false); // Não mostrar se não houver instância
       }
     } catch (error) {
       console.error("Erro ao carregar instância:", error);
@@ -333,6 +452,7 @@ export default function Integrations() {
       setInstanceData(instance);
       setIsModalOpen(false);
       setShowPairingCard(true);
+      setShouldShowPairing(true); // Permitir mostrar tela de pareamento
       setFormData({ companyName: "", phone: "" });
       
       toast.success("Instância criada com sucesso!");
@@ -553,12 +673,22 @@ export default function Integrations() {
           console.log("Código salvo no banco com sucesso!");
         }
 
-        // Atualizar estado local
-        setDbInstance({
-          ...dbInstance,
-          qr_code: qrCode,
-          pairing_code: pairingCode,
+        // Atualizar estado local apenas se os valores mudaram
+        setDbInstance((prev) => {
+          if (!prev) return prev;
+          if (prev.qr_code === qrCode && prev.pairing_code === pairingCode) {
+            return prev; // Não atualizar se os valores são os mesmos
+          }
+          return {
+            ...prev,
+            qr_code: qrCode,
+            pairing_code: pairingCode,
+          };
         });
+
+        // Resetar contador de tentativas ao gerar novo QR code
+        verificationAttemptsRef.current = 0;
+        setVerificationAttempts(0);
 
         if (pairingCode) {
           toast.success("Código de pareamento gerado com sucesso!");
@@ -576,6 +706,21 @@ export default function Integrations() {
     } finally {
       setIsGeneratingQR(false);
     }
+  };
+
+  const handleBackToStart = () => {
+    // Limpar todos os estados relacionados à instância
+    setDbInstance(null);
+    setInstanceData(null);
+    setInstanceDetails(null);
+    setShowPairingCard(false);
+    setShouldShowPairing(false); // Não mostrar tela de pareamento automaticamente
+    setIsCheckingConnection(false);
+    verificationAttemptsRef.current = 0;
+    setVerificationAttempts(0);
+    setIsGeneratingQR(false);
+    
+    toast.info("Voltando ao início...");
   };
 
   // Loading ao carregar instância
@@ -724,8 +869,8 @@ export default function Integrations() {
     );
   }
 
-  // Tela de pareamento - mostra se já existe instância no banco
-  if (showPairingCard && instanceData && dbInstance) {
+  // Tela de pareamento - mostra se já existe instância no banco e shouldShowPairing for true
+  if (showPairingCard && instanceData && dbInstance && shouldShowPairing) {
     const statusColor = dbInstance.status === "connected" ? "text-green-500" : "text-yellow-500";
     const statusBg = dbInstance.status === "connected" ? "bg-green-500" : "bg-yellow-500";
     const statusText = dbInstance.status === "connected" ? "Conectado" : "Aguardando Pareamento";
@@ -843,6 +988,11 @@ export default function Integrations() {
                       <p className="text-xs text-muted-foreground">
                         Escaneie este QR Code com seu WhatsApp
                       </p>
+                      {isCheckingConnection && verificationAttempts > 0 && (
+                        <p className="text-xs text-muted-foreground">
+                          Tentativa {verificationAttempts} de 10
+                        </p>
+                      )}
                     </div>
                   ) : dbInstance.pairing_code ? (
                     // Exibir Código de Pareamento
@@ -877,6 +1027,11 @@ export default function Integrations() {
                         <p className="text-xs text-muted-foreground">
                           Digite este código no WhatsApp para conectar
                         </p>
+                        {isCheckingConnection && verificationAttempts > 0 && (
+                          <p className="text-xs text-muted-foreground">
+                            Tentativa {verificationAttempts} de 10
+                          </p>
+                        )}
                       </div>
                     </div>
                   ) : (
@@ -897,10 +1052,18 @@ export default function Integrations() {
             {/* Botões */}
             <div className="flex flex-col gap-3 items-center pt-4">
               {dbInstance.status === "connected" ? (
-                // Nenhum botão quando conectado - detalhes carregam automaticamente
-                null
+                // Botão Voltar quando conectado
+                <Button
+                  onClick={handleBackToStart}
+                  variant="outline"
+                  size="lg"
+                  className="w-full"
+                >
+                  <ArrowLeft className="mr-2 h-5 w-5" />
+                  Voltar ao Início
+                </Button>
               ) : (
-                // Botão Gerar QR Code quando não conectado
+                // Botões quando não conectado
                 <>
                   <Button
                     onClick={() => {
@@ -909,7 +1072,7 @@ export default function Integrations() {
                     }}
                     disabled={isGeneratingQR}
                     size="lg"
-                    className="bg-green-600 hover:bg-green-700 text-white"
+                    className="bg-green-600 hover:bg-green-700 text-white w-full"
                   >
                     {isGeneratingQR ? (
                       <>
@@ -922,6 +1085,16 @@ export default function Integrations() {
                         Gerar QR Code
                       </>
                     )}
+                  </Button>
+                  
+                  <Button
+                    onClick={handleBackToStart}
+                    variant="outline"
+                    size="lg"
+                    className="w-full"
+                  >
+                    <ArrowLeft className="mr-2 h-5 w-5" />
+                    Voltar ao Início
                   </Button>
                   
                   {isCheckingConnection && (
